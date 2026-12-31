@@ -100,7 +100,8 @@ def scores(refs, hyps):
 def report(df, predictions):
     df = df.copy()
     df["prediction"] = [predictions[n] for n in df.file_name]
-    refs = [clean(t) for t in df.transcription]
+    reference_column = "original" if "original" in df.columns else "transcription"
+    refs = [clean(t) for t in df[reference_column]]
     hyps = [clean(t) for t in df.prediction]
 
     keep = [i for i, r in enumerate(refs) if r]     # jiwer needs a reference
@@ -111,12 +112,18 @@ def report(df, predictions):
     hyps_adj = [to_devanagari(h, mapping) for h in hyps]
 
     df["reference_devanagari"] = adjusted
-    df["WER %"] = [100 * jiwer.wer(r, h) for r, h in zip(adjusted, hyps_adj)]
-    df["CER %"] = [100 * jiwer.cer(r, h) for r, h in zip(adjusted, hyps_adj)]
-    df["sentence_error"] = [int(r != h) for r, h in zip(adjusted, hyps_adj)]
+    df["WER %"] = [100 * jiwer.wer(r, h) for r, h in zip(refs, hyps)]
+    df["CER %"] = [100 * jiwer.cer(r, h) for r, h in zip(refs, hyps)]
+    df["WER % (mapped)"] = [100 * jiwer.wer(r, h)
+                            for r, h in zip(adjusted, hyps_adj)]
+    df["CER % (mapped)"] = [100 * jiwer.cer(r, h)
+                            for r, h in zip(adjusted, hyps_adj)]
+    df["sentence_error"] = [int(r != h) for r, h in zip(refs, hyps)]
 
+    raw_label = ("Raw reference (metadata original)"
+                 if reference_column == "original" else "Raw reference")
     summary = pd.DataFrame([
-        {"scoring": "Raw reference (English in Latin)", **scores(refs, hyps)},
+        {"scoring": raw_label, **scores(refs, hyps)},
         {"scoring": "English mapped to Devanagari", **scores(adjusted, hyps_adj)},
     ])
     summary["clips"] = len(df)
@@ -137,7 +144,10 @@ def report(df, predictions):
 def main():
     root = data_dir()
     meta, folder = SPLITS[SPLIT]
-    df = pd.read_csv(root / meta, encoding="utf-8-sig")[["file_name", "transcription"]]
+    columns = ["file_name", "transcription"]
+    if SPLIT == "validation":
+        columns.append("original")
+    df = pd.read_csv(root / meta, encoding="utf-8-sig")[columns]
     if LIMIT:
         df = df.head(LIMIT)
     report(df, transcribe(df, root / folder))
