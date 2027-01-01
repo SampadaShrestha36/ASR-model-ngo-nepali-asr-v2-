@@ -19,6 +19,7 @@ LIMIT = None             # set to 5 for a quick test
 SPLITS = {"eval": ("metadata_cycle2.csv", "eval_audios"),
           "train": ("metadata_cycle1.csv", "audios"),
           "validation": (str(Path("metadata_validation.csv").resolve()), "audios")}
+BATCH = 8                # lower to 4 or 1 if the GPU runs out of memory
 PRED_FILE = Path(f"predictions_{SPLIT}.csv")
 MAP_FILE = Path("english_words.csv")
 OUT_FILE = Path(f"results_{SPLIT}.xlsx")
@@ -50,16 +51,42 @@ def transcribe(df, audio_dir):
                    device="cuda:0" if gpu else "cpu",
                    dtype=torch.float16 if gpu else torch.float32)
 
-    for i, name in enumerate(todo, 1):
-        audio, sr = sf.read(audio_dir / Path(name).name, dtype="float32",
-                            always_2d=True)
-        out = asr({"raw": audio.mean(axis=1), "sampling_rate": sr},
-                  generate_kwargs={"language": "ne", "task": "transcribe"})
-        done[name] = out["text"].strip()
-        print(f"[{i}/{len(todo)}] {name}: {done[name]}")
-        # saved after every clip, so an interrupted run can resume
+    for start in range(0, len(todo), BATCH):
+        names, inputs = [], []
+        for name in todo[start:start + BATCH]:
+            try:
+                audio, sr = sf.read(audio_dir / Path(name).name,
+                                    dtype="float32", always_2d=True)
+            except Exception as e:
+                print("skipped", name, e)
+                continue
+            names.append(name)
+            inputs.append({"raw": audio.mean(axis=1), "sampling_rate": sr})
+        if not names:
+            continue
+
+        # clips over 30 s have longer features and cannot share a batch
+        kwargs = {"language": "ne", "task": "transcribe"}
+        short = [i for i, x in enumerate(inputs)
+                 if len(x["raw"]) <= 30 * x["sampling_rate"]]
+        results = [None] * len(inputs)
+        if short:
+            outputs = asr([dict(inputs[i]) for i in short],
+                          batch_size=BATCH if gpu else 1,
+                          generate_kwargs=kwargs)
+            for i, out in zip(short, outputs):
+                results[i] = out
+        for i in range(len(inputs)):
+            if results[i] is None:             # long clip, on its own
+                results[i] = asr(dict(inputs[i]), return_timestamps=True,
+                                 generate_kwargs=kwargs)
+
+        for name, out in zip(names, results):
+            done[name] = out["text"].strip()
+        # saved after every batch, so an interrupted run can resume
         pd.DataFrame({"file_name": list(done), "prediction": list(done.values())}
                      ).to_csv(PRED_FILE, index=False, encoding="utf-8-sig")
+        print(f"{min(start + BATCH, len(todo))}/{len(todo)} done")
     return done
 
 
@@ -99,9 +126,9 @@ def scores(refs, hyps):
 
 def report(df, predictions):
     df = df.copy()
+    df = df[df.file_name.isin(predictions)].copy()
     df["prediction"] = [predictions[n] for n in df.file_name]
-    reference_column = "original" if "original" in df.columns else "transcription"
-    refs = [clean(t) for t in df[reference_column]]
+    refs = [clean(t) for t in df.transcription]
     hyps = [clean(t) for t in df.prediction]
 
     keep = [i for i, r in enumerate(refs) if r]     # jiwer needs a reference
@@ -112,18 +139,12 @@ def report(df, predictions):
     hyps_adj = [to_devanagari(h, mapping) for h in hyps]
 
     df["reference_devanagari"] = adjusted
-    df["WER %"] = [100 * jiwer.wer(r, h) for r, h in zip(refs, hyps)]
-    df["CER %"] = [100 * jiwer.cer(r, h) for r, h in zip(refs, hyps)]
-    df["WER % (mapped)"] = [100 * jiwer.wer(r, h)
-                            for r, h in zip(adjusted, hyps_adj)]
-    df["CER % (mapped)"] = [100 * jiwer.cer(r, h)
-                            for r, h in zip(adjusted, hyps_adj)]
-    df["sentence_error"] = [int(r != h) for r, h in zip(refs, hyps)]
+    df["WER %"] = [100 * jiwer.wer(r, h) for r, h in zip(adjusted, hyps_adj)]
+    df["CER %"] = [100 * jiwer.cer(r, h) for r, h in zip(adjusted, hyps_adj)]
+    df["sentence_error"] = [int(r != h) for r, h in zip(adjusted, hyps_adj)]
 
-    raw_label = ("Raw reference (metadata original)"
-                 if reference_column == "original" else "Raw reference")
     summary = pd.DataFrame([
-        {"scoring": raw_label, **scores(refs, hyps)},
+        {"scoring": "Raw reference (English in Latin)", **scores(refs, hyps)},
         {"scoring": "English mapped to Devanagari", **scores(adjusted, hyps_adj)},
     ])
     summary["clips"] = len(df)
@@ -144,10 +165,7 @@ def report(df, predictions):
 def main():
     root = data_dir()
     meta, folder = SPLITS[SPLIT]
-    columns = ["file_name", "transcription"]
-    if SPLIT == "validation":
-        columns.append("original")
-    df = pd.read_csv(root / meta, encoding="utf-8-sig")[columns]
+    df = pd.read_csv(root / meta, encoding="utf-8-sig")[["file_name", "transcription"]]
     if LIMIT:
         df = df.head(LIMIT)
     report(df, transcribe(df, root / folder))

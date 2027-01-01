@@ -6,14 +6,16 @@ import csv
 import json
 import random
 import re
+import urllib.error
 import urllib.request
 from pathlib import Path
 
 from transcribe_eval import data_dir
 
 MODEL = "gemma4:e4b"
-CLIPS = 300
-CPU_ONLY = True                      # set True if Ollama crashes on the GPU
+SOURCE = "metadata_cycle1.csv"        # the 10,000-clip file
+CLIPS = None                          # None = every transcript
+CPU_ONLY = True                       # False if Ollama works on your GPU
 OUT = Path("metadata_validation.csv")
 MAP_FILE = Path("english_words.csv")
 LATIN = re.compile(r"[A-Za-z]+(?:['’][A-Za-z]+)*")
@@ -51,10 +53,11 @@ def save_map(mapping):
 
 
 def main():
-    rows = [r for r in read_rows(data_dir() / "metadata_cycle1.csv")
+    rows = [r for r in read_rows(data_dir() / SOURCE)
             if r["transcription"].strip()]
     random.seed(42)
-    picked = random.sample(rows, min(CLIPS, len(rows)))
+    picked = random.sample(rows, CLIPS) if CLIPS else rows
+    print(f"{len(picked)} transcripts from {SOURCE}")
 
     mapping = {}
     if MAP_FILE.exists():
@@ -71,6 +74,8 @@ def main():
                 answer = ask(batch)
             except json.JSONDecodeError:
                 continue
+            except urllib.error.HTTPError as e:
+                raise SystemExit("Ollama error: " + e.read().decode())
             mapping.update({w: answer[w] for w in batch if w in answer})
             save_map(mapping)
             print(f"converted {min(i + attempt, len(todo))}/{len(todo)} words")
